@@ -8,6 +8,8 @@ import Modal from './Modal'
 
 const REC = 'suivi_comptes_recurrences'
 const CAT = 'suivi_comptes_categories'
+const NEW = '__new__'
+const same = (a, b) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase()
 const today = () => format(new Date(), 'yyyy-MM-dd')
 const REC0 = { frequence: 'mensuel', intervalle_jours: 7, date_fin: '' }
 const FREQ_LABELS = {
@@ -74,12 +76,15 @@ export default function TransactionFormModal() {
   const [rec, setRec] = useState(REC0)
   const [tierSearch, setTierSearch] = useState('')
   const [tierDropdown, setTierDropdown] = useState(false)
+  // Saisie libre d'une catégorie / sous-catégorie : null = choix dans la liste, texte = nouveau nom
+  const [newParent, setNewParent] = useState(null)
+  const [newSous, setNewSous] = useState(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => {
     if (!open) return
-    setMode('transaction'); setError(''); setIsRecurrent(false); setRec(REC0)
+    setMode('transaction'); setError(''); setNewParent(null); setNewSous(null); setIsRecurrent(false); setRec(REC0)
     if (transaction) {
       setForm({
         compte_id: transaction.compte_id, date: transaction.date,
@@ -112,7 +117,19 @@ export default function TransactionFormModal() {
 
   function selectTiers(t) {
     setForm(f => ({ ...f, tiers_id: t.id, tiers_nom: t.nom, categorie_id: t.categorie_id || f.categorie_id }))
+    if (t.categorie_id) { setNewParent(null); setNewSous(null) }
     setTierSearch(t.nom); setTierDropdown(false)
+  }
+
+  function chooseParent(v) {
+    const isNew = v === NEW
+    setNewParent(isNew ? '' : null); setNewSous(isNew ? '' : null)
+    setField('categorie_id', isNew ? '' : categories.find(c => c.parent === v)?.id || '')
+  }
+
+  function chooseSous(v) {
+    if (v === NEW) return setNewSous('')
+    setNewSous(null); setField('categorie_id', v)
   }
 
   async function save(fn) {
@@ -141,11 +158,30 @@ export default function TransactionFormModal() {
     return c.id
   }
 
+  // Catégorie saisie à la main : on réutilise celle qui existe déjà (sans tenir compte des majuscules) ou on la crée.
+  async function resolveCategory() {
+    if (newParent === null && newSous === null) return form.categorie_id || null
+    const typed = newParent === null ? selectedParent : newParent.trim()
+    const sous = (newSous || '').trim()
+    if (!typed) throw new Error('Veuillez saisir le nom de la catégorie.')
+    if (newParent === null && !sous) throw new Error('Veuillez saisir le nom de la sous-catégorie.')
+    const parent = catParents.find(p => same(p, typed)) || typed
+    let id = categories.find(c => c.parent === parent && same(c.sous_categorie, sous))?.id
+    if (!id) {
+      const { data, error } = await supabase.from(CAT).insert({ parent, sous_categorie: sous || null }).select('id').single()
+      if (error) throw error
+      id = data.id
+      await loadCategories()
+    }
+    // Si la suite échoue, la catégorie reste sélectionnée et n'est pas recréée au second essai.
+    setField('categorie_id', id); setNewParent(null); setNewSous(null)
+    return id
+  }
+
   // Tiers saisi à la main : on le retrouve (même nom) ou on le crée avec la catégorie choisie,
   // pour que la catégorie se remplisse toute seule la prochaine fois. Ne change jamais la catégorie d'un tiers déjà catégorisé.
-  async function resolveTiers() {
+  async function resolveTiers(cat) {
     const nom = form.tiers_nom.trim()
-    const cat = form.categorie_id || null
     const known = tiers.find(t => t.id === form.tiers_id) || tiers.find(t => t.nom.toLowerCase() === nom.toLowerCase())
     if (known) {
       if (!known.categorie_id && cat) { ok(await supabase.from('suivi_comptes_tiers').update({ categorie_id: cat }).eq('id', known.id)); loadTiers() }
@@ -160,10 +196,11 @@ export default function TransactionFormModal() {
   const submitTransaction = e => {
     e.preventDefault()
     save(async () => {
-      const tiers_id = form.tiers_nom.trim() ? await resolveTiers() : null
+      const categorie_id = await resolveCategory()
+      const tiers_id = form.tiers_nom.trim() ? await resolveTiers(categorie_id) : null
       const row = {
         compte_id: form.compte_id, date: form.date, tiers_id, tiers_nom: form.tiers_nom.trim(),
-        categorie_id: form.categorie_id || null, montant: parseFloat(form.montant), notes: form.notes,
+        categorie_id, montant: parseFloat(form.montant), notes: form.notes,
       }
       if (transaction) return ok(await supabase.from(TX).update({ ...row, pointee: form.pointee }).eq('id', transaction.id))
       if (!isRecurrent) return ok(await supabase.from(TX).insert({ ...row, pointee: form.pointee }))
@@ -291,16 +328,26 @@ export default function TransactionFormModal() {
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="label">Catégorie</label>
-              <select className="input" value={selectedParent} onChange={e => setField('categorie_id', categories.find(c => c.parent === e.target.value)?.id || '')}>
+              <select className="input" value={newParent !== null ? NEW : selectedParent} onChange={e => chooseParent(e.target.value)}>
                 <option value="">— Catégorie —</option>
                 {catParents.map(p => <option key={p} value={p}>{p}</option>)}
+                <option value={NEW}>+ Nouvelle catégorie…</option>
               </select>
+              {newParent !== null && (
+                <input type="text" className="input mt-2" placeholder="Nom de la catégorie" aria-label="Nom de la nouvelle catégorie"
+                  value={newParent} onChange={e => setNewParent(e.target.value)} autoFocus required />
+              )}
             </div>
             <div>
               <label className="label">Sous-catégorie</label>
-              <select className="input" value={form.categorie_id} onChange={e => setField('categorie_id', e.target.value)} disabled={!selectedParent}>
+              <select className="input" value={newSous !== null ? NEW : form.categorie_id} onChange={e => chooseSous(e.target.value)} disabled={!selectedParent}>
                 {subCats.map(c => <option key={c.id} value={c.id}>{c.sous_categorie || '(aucune)'}</option>)}
+                {(selectedParent || newParent !== null) && <option value={NEW}>+ Nouvelle sous-catégorie…</option>}
               </select>
+              {newSous !== null && (
+                <input type="text" className="input mt-2" placeholder={newParent !== null ? 'Nom (optionnel)' : 'Nom de la sous-catégorie'} aria-label="Nom de la nouvelle sous-catégorie"
+                  value={newSous} onChange={e => setNewSous(e.target.value)} autoFocus={newParent === null} required={newParent === null} />
+              )}
             </div>
           </div>
           <div>
